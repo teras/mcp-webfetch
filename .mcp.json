@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "webfetch": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/teras/mcp-webfetch", "mcp-webfetch"]
+    }
+  }
+}
