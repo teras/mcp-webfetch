@@ -54,8 +54,9 @@ async def fetch_page(
 ) -> str:
     """Fetch a web page using HTTP (httpx) with a realistic Chrome User-Agent.
 
-    Use this when the built-in WebFetch tool is blocked by bot-detection.
-    Returns the raw HTML body as text.
+    Use this as a first attempt to fetch any web page. If this tool fails with
+    a 403/blocked response, you MUST retry with fetch_dynamic_page which uses
+    a real browser and can bypass bot-detection.
 
     Args:
         url: The URL to fetch.
@@ -98,13 +99,15 @@ async def fetch_dynamic_page(
     extract_text: bool = False,
     max_chars: int = MAX_RESPONSE_CHARS,
 ) -> str:
-    """Fetch a web page after JavaScript rendering using Playwright (headless Chromium).
+    """Fetch a web page using a real headless Chromium browser (Playwright).
 
-    Use this when the page content is loaded dynamically via JS and a simple
-    HTTP fetch returns an empty or incomplete page.
+    Use this tool when:
+    - fetch_page failed with 403, 429, or any bot-detection/blocking error
+    - The page requires JavaScript rendering to show its content
+    - A simple HTTP fetch returned empty or incomplete content
 
-    IMPORTANT: Playwright browsers must be installed first.
-    Run: uv run playwright install chromium
+    This is slower than fetch_page but bypasses most bot-detection since it
+    runs a full browser.
 
     Args:
         url: The URL to fetch.

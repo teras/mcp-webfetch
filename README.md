@@ -66,6 +66,30 @@ Once installed, Claude will have access to:
 
 Verify with `/mcp` inside Claude Code.
 
+## Updating
+
+After a new version is pushed to GitHub, update your local installation:
+
+### With uv (recommended)
+
+```bash
+uv cache clean
+```
+
+### With pipx
+
+```bash
+pipx upgrade mcp-webfetch
+```
+
+### With pip + venv
+
+```bash
+~/.local/share/mcp-webfetch/venv/bin/pip install --upgrade git+https://github.com/teras/mcp-webfetch
+```
+
+Then restart the MCP server — either via `/mcp` inside Claude Code or by restarting Claude Code.
+
 ## Development
 
 ```bash
