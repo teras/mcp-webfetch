@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -38,6 +39,103 @@ DEFAULT_HEADERS = {
 }
 
 MAX_RESPONSE_CHARS = 200_000  # safety cap so we don't blow up context
+
+# Public DNS-over-HTTPS resolvers, tried in order when the local resolver fails.
+DOH_PROVIDERS = (
+    "https://1.1.1.1/dns-query",  # Cloudflare
+    "https://8.8.8.8/dns-query",  # Google
+)
+
+# Substrings that identify a name-resolution failure across httpx and Chromium.
+_DNS_ERR_MARKERS = (
+    "err_name_not_resolved",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "getaddrinfo",
+    "failed to resolve",
+)
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers: DNS fallback + Playwright self-heal
+# ---------------------------------------------------------------------------
+
+
+def _is_dns_failure(exc: Exception) -> bool:
+    """True if the exception looks like the local resolver couldn't find a name."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _DNS_ERR_MARKERS)
+
+
+async def _resolve_via_doh(host: str) -> str | None:
+    """Resolve *host* to an IP via public DoH resolvers (1.1.1.1, then 8.8.8.8).
+
+    Prefers IPv4 (A) records from either resolver before falling back to IPv6
+    (AAAA). Returns the first address found, or None if none resolve it.
+    """
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        for rname, rtype in (("A", 1), ("AAAA", 28)):
+            for base in DOH_PROVIDERS:
+                try:
+                    resp = await client.get(
+                        base,
+                        params={"name": host, "type": rname},
+                        headers={"accept": "application/dns-json"},
+                    )
+                    data = resp.json()
+                except Exception:
+                    continue
+                if data.get("Status") != 0:  # 0 == NOERROR
+                    continue
+                for answer in data.get("Answer", []):
+                    if answer.get("type") == rtype and answer.get("data"):
+                        logger.info("DoH resolved %s -> %s via %s", host, answer["data"], base)
+                        return answer["data"]
+    return None
+
+
+async def _install_browser() -> None:
+    """Install the Chromium build matching THIS playwright version.
+
+    Because it runs the playwright shipped in the current environment, the
+    downloaded browser revision always matches what Playwright expects — this
+    is what stops the 'Executable doesn't exist at .../chromium-XXXX' breakage
+    from recurring after a playwright version bump.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "playwright", "install",
+        "chromium-headless-shell", "chromium",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "Playwright browser auto-install failed: "
+            + err.decode(errors="replace")[:800]
+        )
+
+
+async def _launch_chromium(p, host_map: dict[str, str] | None = None):
+    """Launch headless Chromium, self-healing a missing browser build.
+
+    host_map, if given, forces DNS via Chromium's --host-resolver-rules so a
+    name the local resolver can't find is reached through a DoH-resolved IP.
+    """
+    args: list[str] = []
+    if host_map:
+        rules = ",".join(f"MAP {h} {ip}" for h, ip in host_map.items())
+        args.append(f"--host-resolver-rules={rules}")
+    try:
+        return await p.chromium.launch(headless=True, args=args)
+    except Exception as exc:
+        msg = str(exc)
+        if "Executable doesn't exist" in msg or "playwright install" in msg:
+            logger.warning("Chromium missing; auto-installing matching build...")
+            await _install_browser()
+            return await p.chromium.launch(headless=True, args=args)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +169,26 @@ async def fetch_page(
         timeout=httpx.Timeout(timeout),
         http2=True,
     ) as client:
-        resp = await client.get(url, headers=merged_headers)
+        try:
+            resp = await client.get(url, headers=merged_headers)
+        except httpx.ConnectError as exc:
+            # Local resolver failed — retry through a public DoH-resolved IP,
+            # keeping the original Host header and TLS SNI so vhosts and certs
+            # still validate against the real domain.
+            parsed = urlparse(url)
+            host = parsed.hostname
+            ip = await _resolve_via_doh(host) if _is_dns_failure(exc) and host else None
+            if not ip:
+                raise
+            netloc = f"[{ip}]" if ":" in ip else ip
+            if parsed.port:
+                netloc += f":{parsed.port}"
+            ip_url = urlunparse(parsed._replace(netloc=netloc))
+            resp = await client.get(
+                ip_url,
+                headers={**merged_headers, "Host": host},
+                extensions={"sni_hostname": host},
+            )
         resp.raise_for_status()
 
     body = resp.text
@@ -121,17 +238,32 @@ async def fetch_dynamic_page(
     except ImportError:
         return "ERROR: playwright is not installed. Run: uv run playwright install chromium"
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+    async def _open_page(browser):
         context = await browser.new_context(
             user_agent=CHROME_UA,
             viewport={"width": 1920, "height": 1080},
             locale="en-US",
         )
-        page = await context.new_page()
+        return await context.new_page()
+
+    async with async_playwright() as p:
+        browser = await _launch_chromium(p)
+        page = await _open_page(browser)
 
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            except Exception as exc:
+                # Name didn't resolve locally — resolve via DoH (1.1.1.1 / 8.8.8.8)
+                # and relaunch Chromium forcing that IP via --host-resolver-rules.
+                host = urlparse(url).hostname
+                ip = await _resolve_via_doh(host) if _is_dns_failure(exc) and host else None
+                if not ip:
+                    raise
+                await browser.close()
+                browser = await _launch_chromium(p, {host: ip})
+                page = await _open_page(browser)
+                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
 
             if wait_for_selector:
                 await page.wait_for_selector(
